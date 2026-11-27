@@ -72,8 +72,8 @@
       </section>
 
       <section class="card span-7">
-        <h2>轮转与旧写端</h2>
-        <div class="action-grid">
+        <h2>轮转、旧写端与压缩</h2>
+        <div class="action-grid action-grid-3">
           <div class="action-box">
             <h3>① 切换新代际</h3>
             <p>当前文件改名为上一代 <code>.1</code>，并立即创建可写的新当前文件。只保留当前和上一代。</p>
@@ -83,6 +83,11 @@
             <h3>② 旧进程退出后收尾</h3>
             <p>旧进程补写完成后关闭写入端。关闭后该代拒绝追加；再次轮转不必等待读者。</p>
             <button id="close-btn" class="btn danger" type="button">关闭旧写端</button>
+          </div>
+          <div class="action-box">
+            <h3>③ 压缩上一代腾空间</h3>
+            <p>旧写端关闭后，把保留的上一代流式压成 gzip。压缩不阻塞追加、续读和轮转；只有成品更小且目标仍保留才替换。</p>
+            <button id="compress-btn" class="btn secondary" type="button">压缩上一代为 gzip</button>
           </div>
         </div>
         <div id="action-message" class="action-message" aria-live="polite"></div>
@@ -129,6 +134,7 @@
                 <th>代际</th>
                 <th>角色</th>
                 <th>文件</th>
+                <th>存储</th>
                 <th>写端</th>
                 <th>行数</th>
                 <th>最近代号</th>
@@ -136,7 +142,7 @@
               </tr>
             </thead>
             <tbody id="generations-body">
-              <tr><td colspan="7" class="muted">加载中…</td></tr>
+              <tr><td colspan="8" class="muted">加载中…</td></tr>
             </tbody>
           </table>
         </div>

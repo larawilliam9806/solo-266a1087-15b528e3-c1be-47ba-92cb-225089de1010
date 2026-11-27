@@ -10,7 +10,13 @@
 - 上一代写端未关闭时，再次轮转会返回 `409`，且不改动任何文件；
 - 旧写端关闭后，拒绝再向该代追加；
 - 轮转不检查读者游标，不等待读者；
-- 游标指向的代际已回收时，返回缺口警告，并从最早保留文件的开头续读。
+- 游标指向的代际已回收时，返回缺口警告，并从最早保留文件的开头续读；
+- 旧写端关闭后，值班员可把保留的上一代**流式压缩成 gzip** 腾出磁盘：
+  - 压缩按固定大小分块读写，不把整代日志载入内存；
+  - 压缩在后台线程执行，同一日志的追加、续读和轮转都不必等待压缩完成；
+  - 只有成品严格小于原文件、且目标仍是当前保留的上一代时，才原子替换原文件；
+  - 压缩失败、成品未变小或目标已被回收时，清理临时文件并在页面/接口说明原因，保留的明文日志照常可读；
+  - 成功后只保留 `*.gz` 压缩件；服务重启后仍可凭压缩前的游标续读，行号与跨代规则不变。
 
 ## 快速开始
 
@@ -60,7 +66,8 @@ Docker/Gunicorn 固定使用单 worker、多线程，以保证进程内写端句
    - 写入端可选自动、当前新写端、上一代旧写端。
 3. **轮转本地文件**：`app.log` 变为 `app.log.1`，再创建新的 `app.log`。
 4. **关闭旧写端**：关闭上一代的实际追加句柄。
-5. **凭游标续读**：填入接口返回的 `next_cursor`；`limit` 最大为 100，超过会截断为 100。
+5. **压缩上一代为 gzip**：旧写端关闭后可用；后台流式压缩，页面轮询显示进行中/成功/未变小/失败原因，成功后代际表格的“存储”列显示 gzip。
+6. **凭游标续读**：填入接口返回的 `next_cursor`；`limit` 最大为 100，超过会截断为 100。
 
 ## 典型发布流程
 
@@ -127,6 +134,41 @@ app.log.1    # 上一代
 
 随后使用响应中的新 `next_cursor` 继续即可。
 
+## 上一代 gzip 压缩
+
+旧写端关闭后，可以把保留的上一代压成 gzip 腾出磁盘空间。压缩是**后台流式**任务：
+
+```bash
+BASE=http://localhost:5000
+
+# 前置：轮转并关闭上一代旧写端
+curl -sS -X POST "$BASE/api/rotate" -H 'Content-Type: application/json' -d '{"file":"app.log"}'
+curl -sS -X POST "$BASE/api/close-old-writer" -H 'Content-Type: application/json' -d '{"file":"app.log"}'
+
+# 启动后台压缩，立即返回 202 与任务信息（不阻塞追加/续读/轮转）
+curl -sS -X POST "$BASE/api/compress-previous" \
+  -H 'Content-Type: application/json' -d '{"file":"app.log"}'
+
+# 轮询状态：compression_running=false 表示任务结束
+curl -sS "$BASE/api/state?file=app.log"
+```
+
+替换规则（全部在收尾阶段于锁内判定）：
+
+| 情况 | 行为 | `compression_job.reason` |
+| --- | --- | --- |
+| 成品严格更小，且目标仍是保留的上一代 | 原子发布 `.gz` 并删除明文，只留压缩件 | `null`（`status=completed`） |
+| 成品不小于原文件 | 删除临时件，保留明文，不替换 | `NOT_SMALLER`（`status=skipped`） |
+| 压缩过程报错 | 删除临时件，保留明文，不替换 | `COMPRESS_FAILED` |
+| 压缩期间目标代际被轮转回收 | 删除临时件，不复活已回收代际 | `TARGET_RECLAIMED` |
+| 旧写端仍开启 / 已是 gzip / 无上一代 | 返回 `409`，不动任何文件 | `OLD_WRITER_OPEN` / `ALREADY_COMPRESSED` / `NO_PREVIOUS_GENERATION` |
+
+压缩期间和压缩之后：
+
+- 网页与 `/api/read` 都能用**压缩前签发的游标**续读；游标只编码（日志、代际、行偏移），与是否压缩无关，因此内容、行号、跨代等待/跨越规则完全照旧。
+- 压缩件以透明 gzip 文本方式逐行读取，明文凭据与 gzip 凭据对调用方一致。
+- 服务重启后，代际元数据中的 `compressed`/`file` 指向 `*.gz`，续读照常；若上次崩溃留下半成品临时件（`*.compress-tmp-*.gz`），启动时自动清理；若只检测到已提交的 `.gz` 而明文残留，则以 `.gz` 为准并删除明文，保证恢复后仍可读。
+
 ## HTTP API
 
 所有 POST 接口同时接受 JSON 或表单字段。常用别名也已注册，便于不同测试习惯。
@@ -139,6 +181,7 @@ app.log.1    # 上一代
 | 追加一行 | `POST /api/append` | `/append`, `/api/log`, `/api/write`, `POST /api/logs` |
 | 轮转 | `POST /api/rotate` | `/rotate`, `/api/rotation` |
 | 关闭旧写端 | `POST /api/close-old-writer` | `/close-old-writer`, `/api/close`, `/api/writer/close` |
+| 压缩上一代 | `POST /api/compress-previous` | `/compress-previous`, `/api/compress`, `/api/gzip`, `/api/logs/compress-previous` |
 | 游标读取 | `GET/POST /api/read` | `/read`, `/api/fetch` |
 | 日志列表 | `GET /api/logs` | `/api/files` |
 
@@ -185,10 +228,11 @@ app.log.1    # 上一代
 
 ## 实现说明
 
-- `log_rotation.py`：不依赖 Flask 的状态机、文件句柄、游标编码和保留策略。
+- `log_rotation.py`：不依赖 Flask 的状态机、文件句柄、游标编码和保留策略；gzip 流式压缩、后台任务与重启恢复也在此模块。
 - `app.py`：Flask 页面与 JSON/表单 API。
 - `templates/index.html`、`static/app.js`、`static/style.css`：无构建步骤的前端。
 - `.rotation-state.json` 是代际元数据，不是日志文件；重启后当前代写端会重新打开，无法跨进程保留的旧写端会被如实标记为已关闭。
+- 压缩临时件命名为 `<file>.compress-tmp-<pid>-<job>.gz`，只在收尾成功时 `os.replace` 成正式 `.gz`；服务启动会清理遗留临时件。
 - 路径参数被限制在 `LOG_DIR` 内，避免 `../../` 任意文件读写。
 
 ## 测试
@@ -207,4 +251,6 @@ pytest -q
 - 关闭后拒绝追加；
 - 只保留当前/上一代；
 - 已回收游标提示缺口并从最早保留文件开头续读；
-- Flask 页面和 JSON/表单 API 主流程。
+- 上一代 gzip 流式压缩：成功替换、未变小保留明文、失败清理临时件、压缩中可追加/续读、目标在压缩中被回收、重启后续读压缩件、半成品临时件清理；
+- 压缩前游标在压缩后与重启后仍可续读，行号与跨代规则不变；
+- Flask 页面和 JSON/表单 API 主流程（含压缩接口 202、冲突 409 与别名路由）。

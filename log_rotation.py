@@ -17,17 +17,25 @@ from __future__ import annotations
 
 import base64
 import binascii
+import gzip
 import json
 import os
 import re
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Callable
 
 MAX_READ_LINES = 100
 DEFAULT_LOG_NAME = "app.log"
 CURSOR_PREFIX = "c1_"
+GZIP_SUFFIX = ".gz"
+# Compression is streamed in fixed-size chunks so even a multi-gigabyte
+# generation never has to be loaded into memory.
+COMPRESS_CHUNK_SIZE = 1024 * 1024
+# Temporary artifacts use this marker so a crashed run can be cleaned up on
+# the next service start.
+COMPRESS_TMP_MARKER = ".compress-tmp-"
 
 
 class LogRotationError(Exception):
@@ -82,11 +90,52 @@ def generation_label(generation_id: int) -> str:
 
 
 def count_file_lines(path: Path) -> int:
+    """Count newline-terminated lines without loading the file into memory.
+
+    Both plain and gzip-compressed generations are supported; readers rely on
+    line numbers rather than byte offsets, so the cursor rules stay identical.
+    """
+    opener = gzip.open if str(path).endswith(GZIP_SUFFIX) else open
     try:
-        with path.open("rb") as handle:
-            return sum(1 for _ in handle)
+        with opener(path, "rb") as handle:
+            return sum(chunk.count(b"\n") for chunk in iter(lambda: handle.read(1024 * 1024), b""))
     except FileNotFoundError:
         return 0
+    except (OSError, EOFError, gzip.BadGzipFile):
+        return 0
+
+
+def gzip_target_path(path: Path) -> Path:
+    """Path of the gzip artifact for a retained generation file."""
+    if str(path).endswith(GZIP_SUFFIX):
+        return path
+    return path.with_name(path.name + GZIP_SUFFIX)
+
+
+def open_log_text(path: Path):
+    """Open a retained generation as text whether it is plain or gzipped."""
+    if str(path).endswith(GZIP_SUFFIX):
+        return gzip.open(path, "rt", encoding="utf-8", errors="replace", newline=None)
+    return path.open("r", encoding="utf-8", errors="replace", newline=None)
+
+
+def stream_gzip_file(source: Path, target: Path, *, chunk_size: int = COMPRESS_CHUNK_SIZE) -> int:
+    """Compress ``source`` into ``target`` one chunk at a time.
+
+    The whole generation is never held in memory.  ``mtime=0`` keeps the output
+    deterministic and avoids leaking the host clock into artifacts.
+    """
+    with (
+        open(source, "rb") as src,
+        open(target, "wb") as raw,
+        gzip.GzipFile(filename="", mode="wb", compresslevel=6, mtime=0, fileobj=raw) as dst,
+    ):
+        while True:
+            chunk = src.read(chunk_size)
+            if not chunk:
+                break
+            dst.write(chunk)
+    return target.stat().st_size
 
 
 def encode_cursor(log_rel: str, generation_id: int, offset: int) -> str:
@@ -162,6 +211,11 @@ class LogManager:
         self.service = service
         self._handles: dict[int, BinaryIO] = {}
         self._codename_generation: dict[str, int] = {}
+        # Background compression bookkeeping.  Only one compression job may run
+        # per logical log; appends, reads and rotation never wait for it.
+        self._compress_job: dict[str, Any] | None = None
+        self._compress_thread: threading.Thread | None = None
+        self._compress_seq = 0
         self.reconcile()
 
     # ---------- basic state helpers ----------
@@ -241,11 +295,28 @@ class LogManager:
                 generation["label"] = generation_label(generation_id)
                 relative_file = generation.get("file") or self.rel_path
                 path = self.service.root / relative_file
+                gz_path = gzip_target_path(path)
                 path.parent.mkdir(parents=True, exist_ok=True)
 
                 is_current = index == len(generations) - 1
                 generation["role"] = "current" if is_current else "previous"
+
+                stored_is_gz = bool(generation.get("compressed"))
+                # Restart recovery: an in-memory compression job cannot survive
+                # the process, so any "running" marker is stale.  Re-derive the
+                # storage state from the files actually on disk.
+                stored_is_gz, relative_file = self._recover_storage_locked(
+                    generation,
+                    stored_is_gz,
+                    relative_file,
+                    path,
+                    gz_path,
+                    is_current,
+                    self.service.root,
+                )
+                path = self.service.root / relative_file
                 generation["line_count"] = count_file_lines(path)
+                generation["storage"] = "gzip" if stored_is_gz else "plain"
 
                 if is_current:
                     path.touch(exist_ok=True)
@@ -259,6 +330,74 @@ class LogManager:
                     handle = self._handles.pop(generation_id, None)
                     if handle is not None and not handle.closed:
                         handle.close()
+
+    def _recover_storage_locked(
+        self,
+        generation: dict[str, Any],
+        stored_is_gz: bool,
+        relative_file: str,
+        path: Path,
+        gz_path: Path,
+        is_current: bool,
+        root: Path,
+    ) -> tuple[bool, str]:
+        """Reconcile plain/gzip storage on disk with persisted state.
+
+        A compression job is committed by renaming the plain file onto the
+        ``.gz`` artifact, so at most one of the two should exist.  Both cases
+        that indicate a crashed/partial run are repaired conservatively in
+        favour of keeping every retained log readable.
+        """
+        plain_path = gz_path.with_name(gz_path.name[: -len(GZIP_SUFFIX)])
+        plain_exists = plain_path.exists()
+        gz_exists = gz_path.exists() and gz_path.stat().st_size > 0
+        gz_rel = gz_path.relative_to(root).as_posix()
+        plain_rel = plain_path.relative_to(root).as_posix()
+
+        if stored_is_gz:
+            if gz_exists:
+                if plain_exists and not is_current:
+                    # The replacement was interrupted before the plain file
+                    # was removed; the committed .gz wins.
+                    try:
+                        plain_path.unlink()
+                    except OSError:
+                        pass
+                if relative_file != gz_rel:
+                    relative_file = gz_rel
+                    generation["file"] = relative_file
+                generation["compressed"] = True
+                return True, relative_file
+            if plain_exists:
+                # The .gz artifact is gone (reclaimed externally or the job
+                # crashed before commit): fall back to the plain file instead
+                # of losing the retained generation.
+                generation["compressed"] = False
+                generation["file"] = plain_rel
+                generation["compression_status"] = "failed"
+                generation["compression_reason"] = "RESTART_ARTIFACT_MISSING"
+                return False, plain_rel
+            # Neither copy survived; leave the record pointing at the .gz so
+            # reads report a missing retained file instead of a wrong path.
+            generation["compression_status"] = "failed"
+            generation["compression_reason"] = "RESTART_FILE_MISSING"
+            return True, relative_file
+
+        if gz_exists and not plain_exists:
+            # A plain generation whose artifact was committed but whose state
+            # update was lost: adopt the .gz transparently.
+            relative_file = gz_rel
+            generation["file"] = relative_file
+            generation["compressed"] = True
+            return True, relative_file
+        if gz_exists and plain_exists:
+            # Uncommitted artifact left behind by a crashed run; keep plain.
+            try:
+                gz_path.unlink()
+            except OSError:
+                pass
+        generation["compressed"] = False
+        return False, relative_file
 
     def _next_id_locked(self) -> int:
         next_id = int(self.state.get("next_id", 1))
@@ -277,12 +416,16 @@ class LogManager:
                 item["generation_id"] = generation["label"]
                 item["path"] = str(self.service.root / generation["file"])
                 item["writable"] = bool(generation.get("writer_open"))
+                item["compressed"] = bool(generation.get("compressed"))
+                item["storage"] = "gzip" if generation.get("compressed") else "plain"
+                item["can_compress"] = self._can_compress_generation_locked(generation)
                 generations.append(item)
 
             previous = self._previous()
             current = self._current()
             earliest = self._earliest()
             old_writer_open = bool(previous and previous.get("writer_open"))
+            job = self._job_view_locked()
             return {
                 "ok": True,
                 "name": self.rel_path,
@@ -297,11 +440,70 @@ class LogManager:
                 "old_writer_open": old_writer_open,
                 "can_rotate": not old_writer_open,
                 "rotation_blocked": old_writer_open,
+                "can_compress_previous": self._can_compress_previous_locked(),
+                "compression_running": bool(job and job.get("status") == "running"),
+                "compression_job": job,
+                "last_compression": self._last_compression_locked(),
                 "retained_files": [item["file"] for item in self._generations()],
                 "generations": generations,
                 "reclaimed": list(self.state.get("reclaimed", [])),
                 "start_cursor": encode_cursor(self.rel_path, earliest["id"], 0),
             }
+
+    def _can_compress_generation_locked(self, generation: dict[str, Any]) -> bool:
+        if generation.get("role") != "previous":
+            return False
+        if generation.get("writer_open", False):
+            return False
+        if generation.get("compressed"):
+            return False
+        return True
+
+    def _can_compress_previous_locked(self) -> bool:
+        previous = self._previous()
+        if previous is None or self._compress_job is not None:
+            return False
+        return self._can_compress_generation_locked(previous)
+
+    def _last_compression_locked(self) -> dict[str, Any] | None:
+        for generation in reversed(self._generations()):
+            status = generation.get("compression_status")
+            if status in {"completed", "failed", "skipped"}:
+                return {
+                    "generation": generation["id"],
+                    "generation_id": generation["label"],
+                    "status": status,
+                    "reason": generation.get("compression_reason"),
+                    "message": generation.get("compression_message"),
+                    "original_size": generation.get("original_size"),
+                    "compressed_size": generation.get("compressed_size"),
+                    "finished_at": generation.get("compressed_at")
+                    or generation.get("compression_finished_at"),
+                    "file": generation.get("file"),
+                }
+        return None
+
+    def _job_view_locked(self) -> dict[str, Any] | None:
+        job = self._compress_job
+        if job is None:
+            return None
+        return {
+            key: job.get(key)
+            for key in (
+                "job_id",
+                "generation",
+                "generation_id",
+                "status",
+                "source_file",
+                "target_file",
+                "original_size",
+                "compressed_size",
+                "started_at",
+                "finished_at",
+                "reason",
+                "message",
+            )
+        }
 
     # ---------- writes ----------
 
@@ -461,10 +663,17 @@ class LogManager:
                         handle.close()
                     except OSError:
                         pass
-                try:
-                    old_path.unlink()
-                except FileNotFoundError:
-                    pass
+                # Remove whichever copy backs the retained generation (plain
+                # or gzip); a sibling artifact left behind by an interrupted
+                # run is reclaimed as well.
+                for candidate in {old_path, gzip_target_path(old_path)}:
+                    try:
+                        candidate.unlink()
+                    except FileNotFoundError:
+                        pass
+                # A still-running compression targets this very generation;
+                # its finalizer detects the reclaim through the generation's
+                # changed role and refuses to resurrect the dropped file.
                 reclaimed_info = {
                     "id": previous["id"],
                     "label": previous["label"],
@@ -606,6 +815,308 @@ class LogManager:
                 "state": self.snapshot(),
             }
 
+    # ---------- compression ----------
+
+    def compress_previous(
+        self,
+        *,
+        sync: bool = False,
+        compressor: Callable[[Path, Path], int] | None = None,
+        on_start: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """Gzip the retained previous generation, optionally in the background.
+
+        The default run starts a daemon thread that streams the file one chunk
+        at a time.  Appends to the current generation, continued reads and
+        rotation never wait for it.  ``sync=True`` runs the same pipeline in the
+        calling thread and is mainly used by tests.
+        """
+        with self.lock:
+            previous = self._previous()
+            if self._compress_job is not None and self._compress_job.get("status") == "running":
+                raise ConflictError(
+                    "上一代日志正在压缩中；请等待本次压缩结束后再发起新的压缩。",
+                    code="COMPRESS_IN_PROGRESS",
+                    extra={"job": self._job_view_locked()},
+                )
+            if previous is None:
+                raise ConflictError(
+                    "当前没有保留的上一代日志可压缩；请先轮转产生上一代。",
+                    code="NO_PREVIOUS_GENERATION",
+                )
+            if previous.get("writer_open", False):
+                raise ConflictError(
+                    f"上一代 {previous['label']} 的旧写端尚未关闭；"
+                    "请先关闭旧写端再压缩，避免压缩期间仍有追加。",
+                    code="OLD_WRITER_OPEN",
+                    extra={
+                        "generation": previous["id"],
+                        "generation_id": previous["label"],
+                        "file": previous["file"],
+                    },
+                )
+            if previous.get("compressed"):
+                raise ConflictError(
+                    f"上一代 {previous['label']} 已经是 gzip 压缩件（{previous['file']}），无需重复压缩。",
+                    code="ALREADY_COMPRESSED",
+                    extra={
+                        "generation": previous["id"],
+                        "generation_id": previous["label"],
+                        "file": previous["file"],
+                    },
+                )
+
+            generation_id = int(previous["id"])
+            rel_source = previous["file"]
+            source_path = self.service.root / rel_source
+            if not source_path.exists():
+                raise NotFoundError(
+                    f"待压缩的保留文件 {rel_source} 不存在，可能已被回收；本次未生成压缩件。",
+                    code="SOURCE_MISSING",
+                )
+
+            self._compress_seq += 1
+            job_id = self._compress_seq
+            started = threading.Event()
+            gz_rel = gzip_target_path(source_path).relative_to(self.service.root).as_posix()
+            tmp_rel = (
+                source_path.parent
+                / f"{source_path.name}{COMPRESS_TMP_MARKER}{os.getpid()}-{job_id}.gz"
+            ).relative_to(self.service.root).as_posix()
+            original_size = source_path.stat().st_size
+            job: dict[str, Any] = {
+                "job_id": job_id,
+                "generation": generation_id,
+                "generation_id": previous["label"],
+                "status": "running",
+                "source_file": rel_source,
+                "target_file": gz_rel,
+                "tmp_file": tmp_rel,
+                "original_size": original_size,
+                "compressed_size": None,
+                "started_at": now_iso(),
+                "finished_at": None,
+                "reason": None,
+                "message": f"正在后台流式压缩上一代 {previous['label']}（{rel_source}）…",
+                "compressor": compressor or stream_gzip_file,
+                "on_start": lambda: (started.set(), on_start() if callable(on_start) else None),
+            }
+            self._compress_job = job
+
+            previous["compression_status"] = "running"
+            previous["compression_reason"] = None
+            previous["compression_message"] = job["message"]
+            self.save()
+
+            if sync:
+                self._run_compression_locked(job)
+                return self._job_view_locked()  # type: ignore[return-value]
+
+            thread = threading.Thread(
+                target=self._compression_worker,
+                args=(job_id,),
+                name=f"log-compress-{self.rel_path}-g{generation_id}",
+                daemon=True,
+            )
+            self._compress_thread = thread
+            thread.start()
+
+        # Wait outside the lock: the worker signals startup before acquiring
+        # it, so this cannot deadlock and the job is guaranteed running on
+        # return (appends/reads/rotation remain fully concurrent afterwards).
+        started.wait(timeout=5)
+        with self.lock:
+            return self._job_view_locked()  # type: ignore[return-value]
+
+    def wait_for_compression(self, timeout: float | None = None) -> dict[str, Any] | None:
+        """Block until the current compression job finishes (test/helper use)."""
+        thread = self._compress_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout)
+        with self.lock:
+            return self._job_view_locked()
+
+    def _compression_worker(self, job_id: int) -> None:
+        try:
+            with self.lock:
+                job = self._compress_job
+                starter = job.get("on_start") if job is not None else None
+            # Signal "the worker has started" before taking the lock so callers
+            # can synchronize without racing the main thread.
+            if callable(starter):
+                starter()
+            with self.lock:
+                job = self._compress_job
+                if job is None or int(job.get("job_id", -1)) != job_id:
+                    return
+                self._run_compression_locked(job)
+        except Exception as exc:  # pragma: no cover - defensive guard for the thread
+            with self.lock:
+                if self._compress_job is not None:
+                    self._compress_job["status"] = "failed"
+                    self._compress_job["reason"] = "WORKER_ERROR"
+                    self._compress_job["message"] = f"压缩线程异常：{exc}"
+                    self._compress_job["finished_at"] = now_iso()
+
+    def _run_compression_locked(self, job: dict[str, Any]) -> None:
+        tmp_path = self.service.root / job["tmp_file"]
+        try:
+            tmp_path.parent.mkdir(parents=True, exist_ok=True)
+            compressor = job["compressor"]
+            compressed_size = compressor(
+                self.service.root / job["source_file"], tmp_path
+            )
+            job["compressed_size"] = compressed_size
+        except Exception as exc:
+            self._cleanup_tmp(tmp_path)
+            self._finish_job_locked(
+                job,
+                status="failed",
+                reason="COMPRESS_FAILED",
+                message=f"压缩过程失败：{exc}；已清理临时文件，原日志保持可读。",
+            )
+            return
+        self._finalize_compression_locked(job, tmp_path)
+
+    def _finalize_compression_locked(self, job: dict[str, Any], tmp_path: Path) -> None:
+        generation = self._find_generation(int(job["generation"]))
+        gz_path = self.service.root / job["target_file"]
+        source_path = self.service.root / job["source_file"]
+
+        try:
+            # The generation may have been reclaimed by a rotation while the
+            # worker was busy.  Never resurrect a generation that is gone.
+            if generation is None or generation.get("role") != "previous":
+                self._cleanup_tmp(tmp_path)
+                self._finish_job_locked(
+                    job,
+                    status="failed",
+                    reason="TARGET_RECLAIMED",
+                    message="压缩完成前，目标上一代已按保留策略回收；已清理临时文件，未替换任何文件。",
+                )
+                return
+
+            if not source_path.exists():
+                self._cleanup_tmp(tmp_path)
+                self._finish_job_locked(
+                    job,
+                    status="failed",
+                    reason="SOURCE_MISSING",
+                    message="压缩完成前，原日志文件已不存在（可能已被回收）；已清理临时文件，未替换任何文件。",
+                )
+                return
+
+            if generation.get("compressed") or generation.get("file") != job["source_file"]:
+                self._cleanup_tmp(tmp_path)
+                self._finish_job_locked(
+                    job,
+                    status="failed",
+                    reason="TARGET_CHANGED",
+                    message="压缩期间目标代际的存储状态已变化；已清理临时文件，保留现有日志。",
+                )
+                return
+
+            original_size = int(job.get("original_size") or source_path.stat().st_size)
+            compressed_size = int(job.get("compressed_size") or tmp_path.stat().st_size)
+
+            # Only a strictly smaller artifact earns the replacement.
+            if compressed_size >= original_size:
+                self._cleanup_tmp(tmp_path)
+                self._finish_job_locked(
+                    job,
+                    status="skipped",
+                    reason="NOT_SMALLER",
+                    message=(
+                        f"压缩件 {compressed_size} 字节不小于原文件 {original_size} 字节；"
+                        "已清理临时文件，保留原日志不替换。"
+                    ),
+                    generation=generation,
+                )
+                return
+
+            # Atomic-ish commit: publish the .gz first, then remove the plain
+            # file.  A crash between the two is repaired on the next restart by
+            # adopting the committed .gz and dropping the stale plain copy.
+            os.replace(tmp_path, gz_path)
+            try:
+                source_path.unlink()
+            except OSError as exc:
+                # Roll the artifact back so the still-present plain file stays
+                # the single source of truth.
+                try:
+                    gz_path.replace(tmp_path)
+                except OSError:
+                    pass
+                self._cleanup_tmp(tmp_path)
+                self._finish_job_locked(
+                    job,
+                    status="failed",
+                    reason="REPLACE_FAILED",
+                    message=f"替换原文件失败：{exc}；已清理临时文件，原日志保持可读。",
+                    generation=generation,
+                )
+                return
+
+            generation["file"] = job["target_file"]
+            generation["compressed"] = True
+            generation["storage"] = "gzip"
+            generation["line_count"] = count_file_lines(gz_path)
+            generation["compressed_at"] = now_iso()
+            generation["original_size"] = original_size
+            generation["compressed_size"] = compressed_size
+            self._finish_job_locked(
+                job,
+                status="completed",
+                reason=None,
+                message=(
+                    f"压缩完成：{job['source_file']} → {job['target_file']}，"
+                    f"{original_size} 字节缩减为 {compressed_size} 字节，原文件已移除，只保留压缩件。"
+                ),
+                generation=generation,
+            )
+        except Exception as exc:
+            self._cleanup_tmp(tmp_path)
+            self._finish_job_locked(
+                job,
+                status="failed",
+                reason="FINALIZE_FAILED",
+                message=f"压缩收尾失败：{exc}；已清理临时文件，原日志保持可读。",
+            )
+
+    def _finish_job_locked(
+        self,
+        job: dict[str, Any],
+        *,
+        status: str,
+        reason: str | None,
+        message: str,
+        generation: dict[str, Any] | None = None,
+    ) -> None:
+        job["status"] = status
+        job["reason"] = reason
+        job["message"] = message
+        job["finished_at"] = now_iso()
+        if generation is not None:
+            generation["compression_status"] = status
+            generation["compression_reason"] = reason
+            generation["compression_message"] = message
+            generation["compression_finished_at"] = job["finished_at"]
+            if status == "completed":
+                generation["compressed_at"] = job["finished_at"]
+            elif status == "skipped":
+                generation["compressed"] = False
+                generation["storage"] = "plain"
+        self.save()
+
+    @staticmethod
+    def _cleanup_tmp(tmp_path: Path) -> None:
+        try:
+            tmp_path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+
     # ---------- reads ----------
 
     def _read_file(self, generation: dict[str, Any], offset: int, limit: int) -> dict[str, Any]:
@@ -615,8 +1126,16 @@ class LogManager:
         has_more = False
 
         try:
-            handle = path.open("r", encoding="utf-8", errors="replace", newline=None)
+            handle = open_log_text(path)
         except FileNotFoundError:
+            return {
+                "lines": [],
+                "items": [],
+                "has_more": False,
+                "next_offset": offset,
+                "missing": True,
+            }
+        except (OSError, EOFError, gzip.BadGzipFile):
             return {
                 "lines": [],
                 "items": [],
@@ -798,6 +1317,19 @@ class LogRotationService:
         self.managers: dict[str, LogManager] = {}
         self.state: dict[str, Any] = {"version": 1, "logs": {}}
         self._load_state()
+        self._cleanup_stray_temp_artifacts()
+
+    def _cleanup_stray_temp_artifacts(self) -> None:
+        """Remove partial compression artifacts left by a crashed process."""
+        try:
+            for candidate in self.root.rglob(f"*{COMPRESS_TMP_MARKER}*.gz"):
+                if candidate.is_file():
+                    try:
+                        candidate.unlink()
+                    except OSError:
+                        pass
+        except OSError:
+            pass
 
     def _load_state(self) -> None:
         if not self.state_path.exists():

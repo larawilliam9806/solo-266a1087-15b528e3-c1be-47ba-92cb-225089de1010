@@ -4,6 +4,7 @@
   const $ = (id) => document.getElementById(id);
   let currentState = window.__INITIAL_STATE__ || null;
   let toastTimer = null;
+  let compressionPollTimer = null;
 
   function fileValue() {
     return ($("log-name").value || "app.log").trim() || "app.log";
@@ -65,6 +66,8 @@
     const summary = $("state-summary");
     const previous = state.previous_generation_id;
     const oldOpen = state.old_writer_open;
+    const compressJob = state.compression_job || null;
+    const compressing = state.compression_running;
     const items = [
       badge(`当前代：${state.current_generation_id} · ${state.file}`, "info"),
       previous
@@ -76,13 +79,18 @@
       state.can_rotate
         ? badge("允许轮转", "ok")
         : badge("轮转将被拒绝：旧写端未关闭", "bad"),
+      compressing
+        ? badge(`上一代压缩中：${compressJob?.status || "running"}`, "warn")
+        : state.can_compress_previous
+          ? badge("上一代可压缩为 gzip", "ok")
+          : badge("上一代暂不可压缩", ""),
       badge(`保留文件：${state.retained_files.length}/2`, ""),
     ];
     summary.innerHTML = items.join("");
 
     const body = $("generations-body");
     if (!state.generations || state.generations.length === 0) {
-      body.innerHTML = `<tr><td colspan="7" class="muted">暂无代际。</td></tr>`;
+      body.innerHTML = `<tr><td colspan="8" class="muted">暂无代际。</td></tr>`;
     } else {
       body.innerHTML = state.generations
         .slice()
@@ -92,11 +100,15 @@
           const writer = gen.writer_open
             ? `<span class="badge ${gen.role === "current" ? "ok" : "warn"}">开启</span>`
             : `<span class="badge">已关闭</span>`;
+          const storage = gen.compressed
+            ? `<span class="badge ok">gzip 压缩件</span>`
+            : `<span class="badge">明文</span>`;
           return `
             <tr>
               <td><strong>${escapeHtml(gen.label)}</strong></td>
               <td>${role}</td>
               <td><code>${escapeHtml(gen.file)}</code></td>
+              <td>${storage}</td>
               <td>${writer}</td>
               <td>${escapeHtml(gen.line_count ?? 0)}</td>
               <td>${escapeHtml(gen.last_codename || "—")}</td>
@@ -125,6 +137,27 @@
         : oldOpen
           ? `向旧写端 ${previous} 补写一行`
           : `尝试写入已关闭的 ${previous}（应被拒绝）`;
+    }
+
+    const compressButton = $("compress-btn");
+    if (compressButton) {
+      if (compressing) {
+        compressButton.disabled = true;
+        compressButton.textContent = "上一代压缩中…";
+      } else if (!previous) {
+        compressButton.disabled = true;
+        compressButton.textContent = "暂无可压缩的上一代";
+      } else if (oldOpen) {
+        compressButton.disabled = true;
+        compressButton.textContent = "先关闭旧写端再压缩";
+      } else {
+        const previousGen = (state.generations || []).find((gen) => gen.role === "previous");
+        compressButton.disabled = !state.can_compress_previous;
+        compressButton.textContent =
+          previousGen && previousGen.compressed
+            ? "上一代已是 gzip 压缩件"
+            : "压缩上一代为 gzip";
+      }
     }
   }
 
@@ -246,6 +279,49 @@
     }
   }
 
+  function stopCompressionPolling() {
+    if (compressionPollTimer) {
+      clearInterval(compressionPollTimer);
+      compressionPollTimer = null;
+    }
+  }
+
+  function startCompressionPolling() {
+    stopCompressionPolling();
+    compressionPollTimer = setInterval(async () => {
+      try {
+        const state = await api("/api/state");
+        renderState(state);
+        if (!state.compression_running) {
+          stopCompressionPolling();
+          const job = state.compression_job;
+          if (job && (job.status === "completed" || job.status === "failed" || job.status === "skipped")) {
+            const kind = job.status === "completed" ? "success" : "error";
+            showToast(job.message || "压缩已结束。", kind);
+          }
+        }
+      } catch (error) {
+        stopCompressionPolling();
+      }
+    }, 800);
+  }
+
+  async function compressPrevious() {
+    try {
+      const data = await api("/api/compress-previous", {
+        method: "POST",
+        body: { file: fileValue() },
+      });
+      showToast(data.message || "已开始后台流式压缩上一代；追加与续读不受影响。", "success");
+      if (data.state) renderState(data.state);
+      startCompressionPolling();
+    } catch (error) {
+      showToast(`压缩请求被拒绝：${error.message}`, "error");
+      if (error.data?.state) renderState(error.data.state);
+      await refreshState();
+    }
+  }
+
   async function readWithCursor(event) {
     if (event) event.preventDefault();
     const params = new URLSearchParams();
@@ -290,6 +366,7 @@
   });
   $("rotate-btn").addEventListener("click", rotateFile);
   $("close-btn").addEventListener("click", closeOldWriter);
+  $("compress-btn").addEventListener("click", compressPrevious);
   $("read-form").addEventListener("submit", readWithCursor);
   $("refresh-btn").addEventListener("click", refreshState);
   $("load-file-btn").addEventListener("click", loadFile);
@@ -306,5 +383,8 @@
 
   if (window.__INITIAL_STATE__) renderState(window.__INITIAL_STATE__);
   if (window.__INITIAL_READ__) renderRead(window.__INITIAL_READ__);
-  refreshState();
+  if (window.__INITIAL_STATE__?.compression_running) startCompressionPolling();
+  refreshState().then((state) => {
+    if (state && state.compression_running) startCompressionPolling();
+  });
 })();

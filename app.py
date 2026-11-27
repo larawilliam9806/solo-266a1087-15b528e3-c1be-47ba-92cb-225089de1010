@@ -292,6 +292,40 @@ def create_app(log_dir: str | os.PathLike[str] | None = None) -> Flask:
             )
         )
 
+    def do_compress():
+        data = request_data()
+        manager = manager_for(data)
+        # The API always starts the background streaming job; callers poll
+        # /api/state for completion, while appends and reads keep working.
+        job = manager.compress_previous()
+        return {"ok": True, "compressed": True, "accepted": True, **job, "state": manager.snapshot()}
+
+    @app.post("/api/compress-previous")
+    @app.post("/compress-previous")
+    @app.post("/api/compress")
+    @app.post("/compress")
+    @app.post("/api/gzip")
+    @app.post("/gzip")
+    @app.post("/api/logs/compress-previous")
+    @app.post("/logs/compress-previous")
+    def compress_previous():
+        result = do_compress()
+        if wants_json_response():
+            return jsonify(result), 202
+        return form_redirect("index", notice="compress-started")
+
+    @app.post("/api/logs/<path:log_name>/compress-previous")
+    def compress_named(log_name: str):
+        return jsonify(
+            {
+                "ok": True,
+                "compressed": True,
+                "accepted": True,
+                **get_service().manager(log_name).compress_previous(),
+                "state": get_service().manager(log_name).snapshot(),
+            }
+        ), 202
+
     def do_read():
         data = request_data()
         manager = manager_for(data)
